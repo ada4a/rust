@@ -6,8 +6,9 @@ use rustc_data_structures::{snapshot_vec as sv, unify as ut};
 use rustc_middle::ty::{self, OpaqueTypeKey, ProvisionalHiddenType};
 use tracing::debug;
 
-use crate::infer::unify_key::{ConstVidKey, RegionVidKey};
-use crate::infer::{InferCtxtInner, region_constraints, type_variable};
+use crate::infer::region_constraints::{self, RegionVidKey};
+use crate::infer::unify_key::ConstVidKey;
+use crate::infer::{InferCtxtInner, type_variable};
 use crate::traits;
 
 pub struct Snapshot<'tcx> {

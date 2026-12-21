@@ -1,5 +1,6 @@
 //! See `README.md`.
 
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::{cmp, fmt, iter, mem};
 
@@ -17,7 +18,6 @@ use self::CombineMapType::*;
 use self::UndoLog::*;
 use super::{RegionVariableOrigin, Rollback, SubregionOrigin};
 use crate::infer::snapshot::undo_log::{InferCtxtUndoLogs, Snapshot};
-use crate::infer::unify_key::{RegionVariableValue, RegionVidKey};
 
 mod leak_check;
 
@@ -515,6 +515,12 @@ pub struct RegionVariableInfo<'tcx> {
     // This would be currently unsound as it would cause us to drop the universe
     // changes in `lexical_region_resolve`.
     pub universe: ty::UniverseIndex,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum RegionVariableValue<'tcx> {
+    Known { value: ty::Region<'tcx> },
+    Unknown { universe: ty::UniverseIndex },
 }
 
 pub(crate) struct RegionSnapshot {
@@ -1116,6 +1122,83 @@ impl<'tcx> Rollback<UndoLog<'tcx>> for RegionConstraintStorage<'tcx> {
             AddSolverLeafRegionConstraint(index) => {
                 self.solver_data.pop_leaf_constraint();
                 assert_eq!(self.solver_data.leafs_len(), index);
+            }
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////
+
+/// This struct (a newtyped [`ty::RegionVid`]) is used as the unification key
+/// for the [`RegionConstraintStorage::unification_table`];
+/// it carries a [`RegionVariableValue`] along with it.
+#[derive(PartialEq, Copy, Clone, Debug)]
+pub(crate) struct RegionVidKey<'tcx> {
+    pub vid: ty::RegionVid,
+    pub phantom: PhantomData<RegionVariableValue<'tcx>>,
+}
+
+impl<'tcx> From<ty::RegionVid> for RegionVidKey<'tcx> {
+    fn from(vid: ty::RegionVid) -> Self {
+        RegionVidKey { vid, phantom: PhantomData }
+    }
+}
+
+impl<'tcx> ut::UnifyKey for RegionVidKey<'tcx> {
+    type Value = RegionVariableValue<'tcx>;
+    #[inline]
+    fn index(&self) -> u32 {
+        self.vid.as_u32()
+    }
+    #[inline]
+    fn from_index(i: u32) -> Self {
+        RegionVidKey::from(ty::RegionVid::from_u32(i))
+    }
+    fn tag() -> &'static str {
+        "RegionVidKey"
+    }
+}
+
+pub(crate) struct RegionUnificationError;
+
+impl<'tcx> ut::UnifyValue for RegionVariableValue<'tcx> {
+    type Error = RegionUnificationError;
+
+    fn unify_values(value1: &Self, value2: &Self) -> Result<Self, Self::Error> {
+        match (*value1, *value2) {
+            (RegionVariableValue::Known { .. }, RegionVariableValue::Known { .. }) => {
+                Err(RegionUnificationError)
+            }
+
+            (RegionVariableValue::Known { value }, RegionVariableValue::Unknown { universe })
+            | (RegionVariableValue::Unknown { universe }, RegionVariableValue::Known { value }) => {
+                let universe_of_value = match value.kind() {
+                    ty::ReStatic
+                    | ty::ReErased
+                    | ty::ReLateParam(..)
+                    | ty::ReEarlyParam(..)
+                    | ty::ReError(_) => ty::UniverseIndex::ROOT,
+                    ty::RePlaceholder(placeholder) => placeholder.universe,
+                    ty::ReVar(..) | ty::ReBound(..) => bug!("not a universal region"),
+                };
+
+                if universe.can_name(universe_of_value) {
+                    Ok(RegionVariableValue::Known { value })
+                } else {
+                    Err(RegionUnificationError)
+                }
+            }
+
+            (
+                RegionVariableValue::Unknown { universe: a },
+                RegionVariableValue::Unknown { universe: b },
+            ) => {
+                // If we unify two unconstrained regions then whatever
+                // value they wind up taking (which must be the same value) must
+                // be nameable by both universes. Therefore, the resulting
+                // universe is the minimum of the two universes, because that is
+                // the one which contains the fewest names in scope.
+                Ok(RegionVariableValue::Unknown { universe: a.min(b) })
             }
         }
     }
